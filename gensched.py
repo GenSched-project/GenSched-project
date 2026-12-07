@@ -71,6 +71,31 @@ def spt_schedule(jobs):
     return schedule
 
 
+RULES = {
+    "SPT": lambda jobs, j, next_op, job_ready: (jobs[j][next_op[j]][1], j),
+    "LPT": lambda jobs, j, next_op, job_ready: (-jobs[j][next_op[j]][1], j),
+    "FIFO": lambda jobs, j, next_op, job_ready: (job_ready[j], j),
+    "MWKR": lambda jobs, j, next_op, job_ready: (-sum(p for _, p in jobs[j][next_op[j]:]), j),
+}
+
+
+def dispatch_schedule(jobs, rule):
+    n, m = len(jobs), n_machines(jobs)
+    total = sum(len(job) for job in jobs)
+    next_op, job_ready, mach_ready = [0] * n, [0] * n, [0] * m
+    schedule = []
+    while len(schedule) < total:
+        starts = {j: max(job_ready[j], mach_ready[jobs[j][next_op[j]][0]])
+                  for j in range(n) if next_op[j] < len(jobs[j])}
+        t = min(starts.values())
+        j = min((j for j, s in starts.items() if s == t), key=lambda j: rule(jobs, j, next_op, job_ready))
+        mach, p = jobs[j][next_op[j]]
+        schedule.append((j, next_op[j], mach, t, t + p))
+        job_ready[j] = mach_ready[mach] = t + p
+        next_op[j] += 1
+    return schedule
+
+
 def decode(jobs, seq):
     n, m = len(jobs), n_machines(jobs)
     next_op, job_ready = [0] * n, [0] * n

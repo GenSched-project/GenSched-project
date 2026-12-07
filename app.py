@@ -5,14 +5,14 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from gensched import check_schedule, n_machines, parse_instance, run_ga, spt_schedule
+from gensched import RULES, check_schedule, dispatch_schedule, n_machines, parse_instance, run_ga, spt_schedule
 
 DATA_DIR = Path(__file__).parent / "data"
 BKS = {"ta01": 1231, "ta02": 1244, "ta03": 1218, "ta04": 1175, "ta05": 1224,
        "ta06": 1238, "ta07": 1227, "ta08": 1217, "ta09": 1274, "ta10": 1241}
 
 st.set_page_config(page_title="GenSched", layout="wide")
-st.title("GenSched: genetic algorithm vs SPT")
+st.title("GenSched: genetic algorithm vs dispatching rules")
 st.caption("Job shop scheduling: minimise the makespan (time when the last job finishes).")
 
 with st.sidebar:
@@ -47,8 +47,10 @@ if run:
         progress=lambda f, best: bar.progress(f, text=f"Best makespan so far: {best}"))
     bar.empty()
     assert check_schedule(jobs, sched) == cmax
+    rule_scheds = {r: dispatch_schedule(jobs, f) for r, f in RULES.items()}
+    rules = {r: check_schedule(jobs, s) for r, s in rule_scheds.items()}
     st.session_state["result"] = dict(jobs=jobs, spt=spt, spt_cmax=spt_cmax, sched=sched, cmax=cmax,
-                                      runtime=runtime, gens=gens, bks=bks)
+                                      runtime=runtime, gens=gens, bks=bks, rules=rules, rule_scheds=rule_scheds)
 
 result = st.session_state.get("result")
 if not result:
@@ -57,6 +59,7 @@ if not result:
 
 jobs, spt, spt_cmax = result["jobs"], result["spt"], result["spt_cmax"]
 sched, cmax, runtime, gens, bks = result["sched"], result["cmax"], result["runtime"], result["gens"], result["bks"]
+rules, rule_scheds = result["rules"], result["rule_scheds"]
 n, m = len(jobs), n_machines(jobs)
 st.write(f"**{n} jobs, {m} machines, {sum(map(len, jobs))} operations**")
 
@@ -67,12 +70,6 @@ if bks:
     c3.metric("Best known", bks, f"GA gap {100 * (cmax - bks) / bks:.1f}%", delta_color="off")
 else:
     c3.metric("Generations", gens)
-
-job = st.selectbox("Highlight job", range(n), format_func=lambda j: f"J{j}")
-st.caption(f"J{job} is shown in red, its operations are numbered in the order they run, "
-           "and the red line follows the job from machine to machine. All other jobs are grey. "
-           "The bars on the right show how long each machine stays idle.")
-
 
 def idle_percent(sched, cmax):
     return [100 * (cmax - sum(e - s for _, _, mm, s, e in sched if mm == mach)) / cmax for mach in range(m)]
@@ -141,24 +138,77 @@ def route(sched, title, job, cols=8):
     fig.tight_layout()
     return fig
 
+def rules_chart(rules, cmax, bks):
+    names = list(rules) + ["GA"]
+    values = list(rules.values()) + [cmax]
+    best_rule = min(rules, key=rules.get)
+    colors = ["tab:red" if nm == "GA" else "dimgray" if nm == best_rule else "lightgray" for nm in names]
+    fig, ax = plt.subplots(figsize=(11, 4.2))
+    bars = ax.bar(names, values, color=colors, edgecolor="black", linewidth=0.5, width=0.55)
+    for bar, v in zip(bars, values):
+        ax.text(bar.get_x() + bar.get_width() / 2, v, str(round(v)), ha="center", va="bottom", fontsize=10)
+    low = min(values + ([bks] if bks else []))
+    if bks:
+        ax.axhline(bks, color="black", linestyle="--", linewidth=1.2, label=f"best known {bks}")
+        ax.legend(loc="upper right")
+    ax.set_ylim(0.8 * low, max(values) * 1.08)
+    ax.set_ylabel("Makespan")
+    ax.set_title("Makespan by method (the axis does not start at zero)")
+    fig.tight_layout()
+    return fig
 
-horizon = max(spt_cmax, cmax)
-st.pyplot(gantt(spt, f"SPT rule: makespan {spt_cmax}", spt_cmax, horizon, job))
-st.pyplot(gantt(sched, f"Genetic algorithm: makespan {cmax} ({gens} generations, {runtime:.1f}s)", cmax, horizon, job))
 
-st.subheader(f"Route of J{job}: every operation as an equal-size box")
-st.caption("Each box shows the operation number, the machine and the real duration (M, duration), with start and end time below. "
-           "The Gantt charts above keep the real durations as widths.")
-st.pyplot(route(spt, f"SPT rule: route of J{job}", job))
-st.pyplot(route(sched, f"Genetic algorithm: route of J{job}", job))
+tab_main, tab_rules = st.tabs(["GA vs SPT", "Other rules (bonus)"])
 
-rows = []
-for label, s, c in [("SPT rule", spt, spt_cmax), ("Genetic algorithm", sched, cmax)]:
-    finish, work, wait = job_stats(s, job)
-    rows.append({"schedule": label, "makespan": c, f"J{job} finishes at": finish, f"J{job} processing time": work,
-                 f"J{job} waiting time": wait, "mean machine idle, %": round(float(np.mean(idle_percent(s, c))), 1)})
-st.table(pd.DataFrame(rows).set_index("schedule"))
+with tab_main:
+    job = st.selectbox("Highlight job", range(n), format_func=lambda j: f"J{j}")
+    st.caption(f"J{job} is shown in red, its operations are numbered in the order they run, "
+               "and the red line follows the job from machine to machine. All other jobs are grey. "
+               "The bars on the right show how long each machine stays idle.")
 
-with st.expander("GA schedule as a table"):
-    st.dataframe(pd.DataFrame(sorted(sched, key=lambda r: (r[2], r[3])),
-                              columns=["job", "operation", "machine", "start", "end"]))
+    horizon = max(spt_cmax, cmax)
+    st.pyplot(gantt(spt, f"SPT rule: makespan {spt_cmax}", spt_cmax, horizon, job))
+    st.pyplot(gantt(sched, f"Genetic algorithm: makespan {cmax} ({gens} generations, {runtime:.1f}s)", cmax, horizon, job))
+
+    st.subheader(f"Route of J{job}: every operation as an equal-size box")
+    st.caption("Each box shows the operation number, the machine and the real duration (M, duration), with start and end time below. "
+               "The Gantt charts above keep the real durations as widths.")
+    st.pyplot(route(spt, f"SPT rule: route of J{job}", job))
+    st.pyplot(route(sched, f"Genetic algorithm: route of J{job}", job))
+
+    rows = []
+    for label, s, c in [("SPT rule", spt, spt_cmax), ("Genetic algorithm", sched, cmax)]:
+        finish, work, wait = job_stats(s, job)
+        rows.append({"schedule": label, "makespan": c, f"J{job} finishes at": finish, f"J{job} processing time": work,
+                     f"J{job} waiting time": wait, "mean machine idle, %": round(float(np.mean(idle_percent(s, c))), 1)})
+    st.table(pd.DataFrame(rows).set_index("schedule"))
+
+    with st.expander("GA schedule as a table"):
+        st.dataframe(pd.DataFrame(sorted(sched, key=lambda r: (r[2], r[3])),
+                                  columns=["job", "operation", "machine", "start", "end"]))
+
+with tab_rules:
+    best_rule = min(rules, key=rules.get)
+    best_val = rules[best_rule]
+    b1, b2, b3 = st.columns(3)
+    b1.metric(f"Best simple rule ({best_rule})", best_val)
+    b2.metric("GA makespan", cmax)
+    b3.metric("GA vs best simple rule", f"{100 * (best_val - cmax) / best_val:.1f}% shorter")
+    st.caption("Each rule picks, among the operations that can start earliest: SPT the shortest, LPT the longest, "
+               "FIFO the one whose job became ready first, MWKR the one whose job has the most work remaining. "
+               "GA is the run shown in the first tab.")
+    st.pyplot(rules_chart(rules, cmax, bks))
+    rows = []
+    for name, v in list(rules.items()) + [("GA", cmax)]:
+        row = {"method": name, "makespan": v,
+               "GA is shorter by, %": "n/a" if name == "GA" else f"{100 * (v - cmax) / v:.1f}"}
+        if bks:
+            row["gap to best known, %"] = f"{100 * (v - bks) / bks:.1f}"
+        rows.append(row)
+    st.table(pd.DataFrame(rows).set_index("method"))
+
+    with st.expander("Schedule of a simple rule (same highlighted job as in the first tab)"):
+        rule = st.selectbox("Rule", list(rules))
+        rs = rule_scheds[rule]
+        st.pyplot(gantt(rs, f"{rule} rule: makespan {rules[rule]}", rules[rule], max(rules[rule], cmax), job))
+        st.pyplot(route(rs, f"{rule} rule: route of J{job}", job))
