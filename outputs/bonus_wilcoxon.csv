@@ -1,0 +1,3 @@
+comparison,instances,GA_better_on,mean_makespan_reduction,W_statistic,p_value_one_sided
+GA vs SPT,7,7,290.1143,28.0,0.0078
+GA vs best simple rule (per instance),7,7,164.5429,28.0,0.0078
