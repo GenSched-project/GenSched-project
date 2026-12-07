@@ -33,28 +33,32 @@ with st.sidebar:
     seed = st.number_input("Random seed", 0, 10_000, 1)
     run = st.button("Run", type="primary", disabled=not text)
 
-if not run:
+if run:
+    try:
+        jobs = parse_instance(text)
+    except Exception as e:
+        st.error(f"Could not read the instance: {e}")
+        st.stop()
+    spt = spt_schedule(jobs)
+    spt_cmax = check_schedule(jobs, spt)
+    bar = st.progress(0.0, text="Running genetic algorithm...")
+    cmax, sched, runtime, gens = run_ga(
+        jobs, time_limit, int(seed), pop_size=pop_size, mutation_rate=mutation,
+        progress=lambda f, best: bar.progress(f, text=f"Best makespan so far: {best}"))
+    bar.empty()
+    assert check_schedule(jobs, sched) == cmax
+    st.session_state["result"] = dict(jobs=jobs, spt=spt, spt_cmax=spt_cmax, sched=sched, cmax=cmax,
+                                      runtime=runtime, gens=gens, bks=bks)
+
+result = st.session_state.get("result")
+if not result:
     st.info("Choose an instance in the sidebar and press **Run**.")
     st.stop()
 
-try:
-    jobs = parse_instance(text)
-except Exception as e:
-    st.error(f"Could not read the instance: {e}")
-    st.stop()
-
+jobs, spt, spt_cmax = result["jobs"], result["spt"], result["spt_cmax"]
+sched, cmax, runtime, gens, bks = result["sched"], result["cmax"], result["runtime"], result["gens"], result["bks"]
 n, m = len(jobs), n_machines(jobs)
 st.write(f"**{n} jobs, {m} machines, {sum(map(len, jobs))} operations**")
-
-spt = spt_schedule(jobs)
-spt_cmax = check_schedule(jobs, spt)
-
-bar = st.progress(0.0, text="Running genetic algorithm...")
-cmax, sched, runtime, gens = run_ga(
-    jobs, time_limit, int(seed), pop_size=pop_size, mutation_rate=mutation,
-    progress=lambda f, best: bar.progress(f, text=f"Best makespan so far: {best}"))
-bar.empty()
-assert check_schedule(jobs, sched) == cmax
 
 c1, c2, c3 = st.columns(3)
 c1.metric("SPT makespan", spt_cmax)
@@ -64,25 +68,96 @@ if bks:
 else:
     c3.metric("Generations", gens)
 
+job = st.selectbox("Highlight job", range(n), format_func=lambda j: f"J{j}")
+st.caption(f"J{job} is shown in red, its operations are numbered in the order they run, "
+           "and the red line follows the job from machine to machine. All other jobs are grey. "
+           "The bars on the right show how long each machine stays idle.")
 
-def gantt(sched, title, horizon):
-    colors = plt.cm.tab20(np.linspace(0, 1, 20))
-    fig, ax = plt.subplots(figsize=(11, 0.35 * m + 1.8))
+
+def idle_percent(sched, cmax):
+    return [100 * (cmax - sum(e - s for _, _, mm, s, e in sched if mm == mach)) / cmax for mach in range(m)]
+
+
+def job_stats(sched, job):
+    own = [(k, mach, s, e) for j, k, mach, s, e in sched if j == job]
+    finish = max(e for *_, e in own)
+    work = sum(e - s for _, _, s, e in own)
+    return finish, work, finish - work
+
+
+def gantt(sched, title, cmax, horizon, job):
+    fig, (ax, axb) = plt.subplots(1, 2, figsize=(14, 0.35 * m + 2), gridspec_kw={"width_ratios": [3, 1]})
+    own = sorted((k, mach, s, e) for j, k, mach, s, e in sched if j == job)
     for j, k, mach, s, e in sched:
-        ax.barh(mach, e - s, left=s, color=colors[j % 20], edgecolor="black", linewidth=0.3)
-    ax.axvline(max(e for *_, e in sched), color="red", linestyle="--")
+        if j != job:
+            ax.barh(mach, e - s, left=s, color="lightgray", edgecolor="white", linewidth=0.3)
+    ax.plot([(s + e) / 2 for _, _, s, e in own], [mach for _, mach, _, _ in own],
+            color="tab:red", alpha=0.5, linewidth=1.2, zorder=2)
+    for k, mach, s, e in own:
+        ax.barh(mach, e - s, left=s, color="tab:red", edgecolor="black", linewidth=0.6, zorder=3)
+        ax.text((s + e) / 2, mach, str(k + 1), ha="center", va="center", fontsize=8, color="white", zorder=4)
+    ax.axvline(cmax, color="black", linestyle="--")
     ax.set_yticks(range(m), [f"M{i}" for i in range(m)])
     ax.invert_yaxis()
     ax.set_xlim(0, horizon * 1.02)
     ax.set_title(title)
     ax.set_xlabel("Time")
+    idle = idle_percent(sched, cmax)
+    axb.barh(range(m), idle, color="tab:blue")
+    axb.axvline(np.mean(idle), color="black", linestyle="--")
+    axb.set_yticks(range(m), [f"M{i}" for i in range(m)])
+    axb.invert_yaxis()
+    axb.set_xlim(0, 100)
+    axb.set_title(f"Idle time per machine, % (mean {np.mean(idle):.0f}%)")
+    axb.set_xlabel("% of makespan")
+    fig.tight_layout()
+    return fig
+
+
+def route(sched, title, job, cols=8):
+    own = sorted((k, mach, s, e) for j, k, mach, s, e in sched if j == job)
+    rows = -(-len(own) // cols)
+    fig, ax = plt.subplots(figsize=(14, 1.9 * rows + 0.6))
+    prev_end = 0
+    for i, (k, mach, s, e) in enumerate(own):
+        r, c = divmod(i, cols)
+        x, y = c, -1.5 * r
+        ax.add_patch(plt.Rectangle((x, y), 0.7, 0.8, facecolor="tab:red", edgecolor="black", linewidth=0.6))
+        ax.text(x + 0.35, y + 0.56, str(k + 1), ha="center", va="center", fontsize=13, fontweight="bold", color="white")
+        ax.text(x + 0.35, y + 0.24, f"M{mach}, {e - s}", ha="center", va="center", fontsize=9, color="white")
+        ax.text(x + 0.35, y - 0.13, f"{s} - {e}", ha="center", va="center", fontsize=8)
+        wait = s - prev_end
+        if c > 0:
+            ax.annotate("", xy=(x, y + 0.4), xytext=(x - 0.3, y + 0.4), arrowprops=dict(arrowstyle="->", color="gray"))
+            if wait > 0:
+                ax.text(x - 0.15, y + 0.47, f"wait {wait}", ha="center", va="bottom", fontsize=7, color="tab:red")
+        elif wait > 0:
+            ax.text(x + 0.35, y + 0.88, (f"starts after waiting {wait}" if i == 0 else f"wait {wait}"), ha="center", va="bottom", fontsize=7, color="tab:red")
+        prev_end = e
+    ax.set_xlim(-0.2, cols - 0.1)
+    ax.set_ylim(-1.5 * (rows - 1) - 0.4, 1.2)
+    ax.axis("off")
+    ax.set_title(title)
     fig.tight_layout()
     return fig
 
 
 horizon = max(spt_cmax, cmax)
-st.pyplot(gantt(spt, f"SPT rule: makespan {spt_cmax}", horizon))
-st.pyplot(gantt(sched, f"Genetic algorithm: makespan {cmax} ({gens} generations, {runtime:.1f}s)", horizon))
+st.pyplot(gantt(spt, f"SPT rule: makespan {spt_cmax}", spt_cmax, horizon, job))
+st.pyplot(gantt(sched, f"Genetic algorithm: makespan {cmax} ({gens} generations, {runtime:.1f}s)", cmax, horizon, job))
+
+st.subheader(f"Route of J{job}: every operation as an equal-size box")
+st.caption("Each box shows the operation number, the machine and the real duration (M, duration), with start and end time below. "
+           "The Gantt charts above keep the real durations as widths.")
+st.pyplot(route(spt, f"SPT rule: route of J{job}", job))
+st.pyplot(route(sched, f"Genetic algorithm: route of J{job}", job))
+
+rows = []
+for label, s, c in [("SPT rule", spt, spt_cmax), ("Genetic algorithm", sched, cmax)]:
+    finish, work, wait = job_stats(s, job)
+    rows.append({"schedule": label, "makespan": c, f"J{job} finishes at": finish, f"J{job} processing time": work,
+                 f"J{job} waiting time": wait, "mean machine idle, %": round(float(np.mean(idle_percent(s, c))), 1)})
+st.table(pd.DataFrame(rows).set_index("schedule"))
 
 with st.expander("GA schedule as a table"):
     st.dataframe(pd.DataFrame(sorted(sched, key=lambda r: (r[2], r[3])),
